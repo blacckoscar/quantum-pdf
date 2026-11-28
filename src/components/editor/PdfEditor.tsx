@@ -7,6 +7,7 @@ import {
   exportEditedPdf,
   extractEditableText,
   extractEmbeddedImages,
+  isTextModified,
   loadPdfJs,
   stripExt,
   type TextItemOverlay,
@@ -48,12 +49,15 @@ type Redaction = {
 
 type Tool = "select" | "text" | "image" | "redact";
 
+const RENDER_SCALE = 2;
+
 export function PdfEditor() {
   const [files, setFiles] = useState<File[]>([]);
   const file = files[0] || null;
   const [pageUrls, setPageUrls] = useState<string[]>([]);
   const [pageSizes, setPageSizes] = useState<{ width: number; height: number }[]>([]);
   const [items, setItems] = useState<TextItemOverlay[]>([]);
+  const [deletedOriginalIds, setDeletedOriginalIds] = useState<string[]>([]);
   const [images, setImages] = useState<PlacedImage[]>([]);
   const [extracted, setExtracted] = useState<
     { id: string; pageIndex: number; url: string; blob: Blob; name: string }[]
@@ -80,9 +84,11 @@ export function PdfEditor() {
       const pdf = await loadPdfJs(await pdfFile.arrayBuffer());
       const urls: string[] = [];
       const sizes: { width: number; height: number }[] = [];
+
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
-        const viewport = page.getViewport({ scale: 1.5 });
+        const base = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: RENDER_SCALE });
         const canvas = document.createElement("canvas");
         canvas.width = viewport.width;
         canvas.height = viewport.height;
@@ -91,14 +97,17 @@ export function PdfEditor() {
           viewport,
           canvas,
         }).promise;
-        urls.push(canvas.toDataURL("image/jpeg", 0.92));
-        sizes.push({ width: viewport.width / 1.5, height: viewport.height / 1.5 });
+        urls.push(canvas.toDataURL("image/jpeg", 0.95));
+        sizes.push({ width: base.width, height: base.height });
       }
+
       const editable = await extractEditableText(pdfFile);
       const embedded = await extractEmbeddedImages(pdfFile);
+
       setPageUrls(urls);
-      setPageSizes(editable.pageSizes.length ? editable.pageSizes : sizes);
+      setPageSizes(sizes);
       setItems(editable.items);
+      setDeletedOriginalIds([]);
       setExtracted(
         embedded.map((img) => ({
           id: img.id,
@@ -168,10 +177,9 @@ export function PdfEditor() {
     setBusy(true);
     setError(null);
     try {
-      const coverOriginalIds = items.filter((i) => i.original).map((i) => i.id);
       const bytes = await exportEditedPdf(file, {
         textOverlays: items,
-        coverOriginalIds,
+        deletedOriginalIds,
         images: images.map((img) => ({
           pageIndex: img.pageIndex,
           bytes: img.bytes,
@@ -197,6 +205,17 @@ export function PdfEditor() {
     }
   }
 
+  function pagePoint(
+    e: React.MouseEvent<HTMLDivElement>,
+    el: HTMLDivElement,
+  ): { x: number; y: number } {
+    const rect = el.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) / zoom,
+      y: (e.clientY - rect.top) / zoom,
+    };
+  }
+
   if (!file) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-10">
@@ -205,8 +224,8 @@ export function PdfEditor() {
             Edit PDF
           </h1>
           <p className="mt-2 text-[var(--muted)]">
-            Select existing text, rewrite it, drop in images, lift embedded art, and export a clean
-            PDF — privately in your browser.
+            Your PDF stays pixel-perfect. Click any text to edit it — nothing moves until you change
+            it.
           </p>
         </div>
         <FileDropzone
@@ -249,15 +268,17 @@ export function PdfEditor() {
           <button
             type="button"
             className="rounded-lg p-2 hover:bg-slate-100"
-            onClick={() => setZoom((z) => Math.max(0.5, z - 0.1))}
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}
           >
             <ZoomOut className="h-4 w-4" />
           </button>
-          <span className="min-w-12 text-center text-xs text-[var(--muted)]">{Math.round(zoom * 100)}%</span>
+          <span className="min-w-12 text-center text-xs text-[var(--muted)]">
+            {Math.round(zoom * 100)}%
+          </span>
           <button
             type="button"
             className="rounded-lg p-2 hover:bg-slate-100"
-            onClick={() => setZoom((z) => Math.min(2.5, z + 0.1))}
+            onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.1).toFixed(2))))}
           >
             <ZoomIn className="h-4 w-4" />
           </button>
@@ -269,6 +290,7 @@ export function PdfEditor() {
               setFiles([]);
               setPageUrls([]);
               setItems([]);
+              setDeletedOriginalIds([]);
             }}
           >
             New file
@@ -292,7 +314,11 @@ export function PdfEditor() {
           </p>
           <div className="space-y-2">
             {pageUrls.map((url, i) => (
-              <a key={url} href={`#page-${i}`} className="block overflow-hidden rounded-lg border border-[var(--line)]">
+              <a
+                key={url}
+                href={`#page-${i}`}
+                className="block overflow-hidden rounded-lg border border-[var(--line)]"
+              >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={url} alt={`Page ${i + 1}`} className="w-full" />
               </a>
@@ -314,14 +340,19 @@ export function PdfEditor() {
                   key={pageIndex}
                   id={`page-${pageIndex}`}
                   className="relative mx-auto overflow-hidden rounded-xl border border-[var(--line)] bg-white shadow-lg"
-                  style={{ width: size.width * zoom, height: size.height * zoom }}
+                  style={{
+                    width: size.width * zoom,
+                    height: size.height * zoom,
+                  }}
                   onClick={(e) => {
-                    if (e.target !== e.currentTarget && (e.target as HTMLElement).tagName !== "IMG")
+                    const target = e.target as HTMLElement;
+                    if (target.closest("[data-hit]")) return;
+                    if (tool === "select") {
+                      setSelectedId(null);
                       return;
+                    }
+                    const { x, y } = pagePoint(e, e.currentTarget);
                     if (tool === "text") {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const x = (e.clientX - rect.left) / zoom;
-                      const y = (e.clientY - rect.top) / zoom;
                       const id = `new-${Date.now()}`;
                       setItems((all) => [
                         ...all,
@@ -329,6 +360,7 @@ export function PdfEditor() {
                           id,
                           pageIndex,
                           text: "New text",
+                          originalText: "",
                           x,
                           y,
                           width: 140,
@@ -342,9 +374,6 @@ export function PdfEditor() {
                       setTool("select");
                     }
                     if (tool === "redact") {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const x = (e.clientX - rect.left) / zoom;
-                      const y = (e.clientY - rect.top) / zoom;
                       setRedactions((all) => [
                         ...all,
                         {
@@ -359,6 +388,7 @@ export function PdfEditor() {
                     }
                   }}
                 >
+                  {/* Exact PDF page — never redrawn as HTML text */}
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={url}
@@ -366,43 +396,65 @@ export function PdfEditor() {
                     className="pointer-events-none absolute inset-0 h-full w-full select-none"
                     draggable={false}
                   />
+
+                  {/* Invisible hit targets over original text; visible only when selected or edited */}
                   {items
                     .filter((item) => item.pageIndex === pageIndex)
-                    .map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={`absolute border text-left ${
-                          selectedId === item.id
-                            ? "border-[var(--brand)] bg-[rgba(15,143,138,0.12)]"
-                            : "border-transparent hover:border-[var(--brand)]/50 hover:bg-white/40"
-                        }`}
-                        style={{
-                          left: item.x * zoom,
-                          top: item.y * zoom,
-                          minWidth: Math.max(12, item.width) * zoom,
-                          minHeight: Math.max(12, item.height) * zoom,
-                          fontSize: item.fontSize * zoom,
-                          color: item.color,
-                          lineHeight: 1.15,
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedId(item.id);
-                          setTool("select");
-                        }}
-                      >
-                        <span className="block whitespace-pre-wrap break-words px-0.5">
-                          {item.text}
-                        </span>
-                      </button>
-                    ))}
+                    .map((item) => {
+                      const modified = isTextModified(item);
+                      const active = selectedId === item.id;
+                      const showText = !item.original || modified;
+
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          data-hit
+                          title={item.original && !modified ? item.text : undefined}
+                          className={`absolute box-border text-left outline-none ${
+                            active
+                              ? "z-20 border-2 border-[var(--brand)] bg-[rgba(15,143,138,0.18)]"
+                              : modified
+                                ? "z-10 border border-transparent"
+                                : "z-10 border border-transparent hover:bg-[rgba(15,143,138,0.14)]"
+                          }`}
+                          style={{
+                            left: item.x * zoom,
+                            top: item.y * zoom,
+                            width: Math.max(8, item.width) * zoom,
+                            height: Math.max(8, item.height) * zoom,
+                            fontSize: item.fontSize * zoom,
+                            color: showText ? item.color : "transparent",
+                            lineHeight: 1.1,
+                            backgroundColor:
+                              item.original && modified
+                                ? "#ffffff"
+                                : active
+                                  ? undefined
+                                  : "transparent",
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedId(item.id);
+                            setTool("select");
+                          }}
+                        >
+                          {showText ? (
+                            <span className="block whitespace-pre px-0.5">{item.text}</span>
+                          ) : (
+                            <span className="sr-only">{item.text}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+
                   {images
                     .filter((img) => img.pageIndex === pageIndex)
                     .map((img) => (
                       <div
                         key={img.id}
-                        className="absolute cursor-move border-2 border-[var(--brand)]"
+                        data-hit
+                        className="absolute z-20 cursor-move border-2 border-[var(--brand)]"
                         style={{
                           left: img.x * zoom,
                           top: img.y * zoom,
@@ -411,6 +463,7 @@ export function PdfEditor() {
                         }}
                         onPointerDown={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           const startX = e.clientX;
                           const startY = e.clientY;
                           const orig = { x: img.x, y: img.y };
@@ -439,12 +492,14 @@ export function PdfEditor() {
                         <img src={img.url} alt="" className="h-full w-full object-contain" />
                       </div>
                     ))}
+
                   {redactions
                     .filter((r) => r.pageIndex === pageIndex)
                     .map((r) => (
                       <div
                         key={r.id}
-                        className="absolute bg-black"
+                        data-hit
+                        className="absolute z-20 bg-black"
                         style={{
                           left: r.x * zoom,
                           top: r.y * zoom,
@@ -465,11 +520,19 @@ export function PdfEditor() {
             </p>
             {selected ? (
               <div className="mt-3 space-y-3">
+                <p className="text-xs text-[var(--muted)]">
+                  {selected.original
+                    ? isTextModified(selected)
+                      ? "Edited — original glyphs covered on export"
+                      : "Original text selected — PDF layout unchanged until you edit"
+                    : "New text overlay"}
+                </p>
                 <label className="block text-sm">
                   <span className="mb-1 block text-[var(--muted)]">Text</span>
                   <textarea
                     value={selected.text}
                     rows={4}
+                    autoFocus
                     className="w-full rounded-xl border border-[var(--line)] px-3 py-2"
                     onChange={(e) =>
                       setItems((all) =>
@@ -514,11 +577,35 @@ export function PdfEditor() {
                     }
                   />
                 </label>
+                {selected.original && isTextModified(selected) && (
+                  <button
+                    type="button"
+                    className="w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm hover:bg-slate-50"
+                    onClick={() =>
+                      setItems((all) =>
+                        all.map((it) =>
+                          it.id === selected.id ? { ...it, text: it.originalText } : it,
+                        ),
+                      )
+                    }
+                  >
+                    Revert to original
+                  </button>
+                )}
                 <button
                   type="button"
                   className="inline-flex items-center gap-2 rounded-xl border border-red-200 px-3 py-2 text-sm text-red-600 hover:bg-red-50"
                   onClick={() => {
-                    setItems((all) => all.filter((it) => it.id !== selected.id));
+                    if (selected.original) {
+                      setDeletedOriginalIds((ids) => [...ids, selected.id]);
+                      setItems((all) =>
+                        all.map((it) =>
+                          it.id === selected.id ? { ...it, text: "" } : it,
+                        ),
+                      );
+                    } else {
+                      setItems((all) => all.filter((it) => it.id !== selected.id));
+                    }
                     setSelectedId(null);
                   }}
                 >
@@ -527,7 +614,8 @@ export function PdfEditor() {
               </div>
             ) : (
               <p className="mt-2 text-sm text-[var(--muted)]">
-                Click any text on the page to edit it, or choose Text to add new content.
+                The page looks exactly like your PDF. Hover text to highlight, then click to edit in
+                this panel.
               </p>
             )}
           </div>
@@ -548,18 +636,19 @@ export function PdfEditor() {
                     key={img.id}
                     type="button"
                     className="overflow-hidden rounded-lg border border-[var(--line)] bg-slate-50 hover:border-[var(--brand)]"
-                    title="Place this image back onto the PDF"
+                    title="Place this image onto the PDF"
                     onClick={() => void replaceWithExtracted(img.id)}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={img.url} alt={img.name} className="aspect-square w-full object-contain" />
+                    <img
+                      src={img.url}
+                      alt={img.name}
+                      className="aspect-square w-full object-contain"
+                    />
                   </button>
                 ))}
               </div>
             )}
-            <p className="mt-2 text-xs text-[var(--muted)]">
-              Click an extracted image to place it. Use Image to upload a replacement.
-            </p>
           </div>
 
           <button
@@ -573,6 +662,7 @@ export function PdfEditor() {
                   id,
                   pageIndex: 0,
                   text: "Heading",
+                  originalText: "",
                   x: 72,
                   y: 72,
                   width: 160,

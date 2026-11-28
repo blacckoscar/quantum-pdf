@@ -485,6 +485,8 @@ export type TextItemOverlay = {
   id: string;
   pageIndex: number;
   text: string;
+  /** Snapshot of the PDF text at load time — used to detect real edits. */
+  originalText: string;
   x: number;
   y: number;
   width: number;
@@ -493,6 +495,11 @@ export type TextItemOverlay = {
   color: string;
   original: boolean;
 };
+
+export function isTextModified(item: TextItemOverlay) {
+  if (!item.original) return true;
+  return item.text !== item.originalText;
+}
 
 export async function extractEditableText(file: File): Promise<{
   pageSizes: { width: number; height: number }[];
@@ -510,19 +517,24 @@ export async function extractEditableText(file: File): Promise<{
     const content = await page.getTextContent();
     for (const raw of content.items) {
       if (!("str" in raw) || !raw.str.trim()) continue;
+      // Match pdf.js text-layer math: viewport space has origin at top-left.
       const tx = pdfjs.Util.transform(viewport.transform, raw.transform);
-      const fontSize = Math.hypot(tx[2], tx[3]);
+      const fontSize = Math.hypot(tx[2], tx[3]) || 12;
+      const scaleX = Math.hypot(tx[0], tx[1]) || 1;
+      const width = (raw.width || 0) * scaleX || fontSize * raw.str.length * 0.5;
+      const height = fontSize * 1.15;
       const x = tx[4];
-      const y = viewport.height - tx[5];
+      const y = tx[5] - fontSize;
       items.push({
         id: `t-${id++}`,
         pageIndex: i - 1,
         text: raw.str,
+        originalText: raw.str,
         x,
-        y: y - fontSize,
-        width: raw.width || fontSize * raw.str.length * 0.5,
-        height: fontSize * 1.2,
-        fontSize: Math.max(8, fontSize),
+        y,
+        width,
+        height,
+        fontSize: Math.max(6, fontSize),
         color: "#111827",
         original: true,
       });
@@ -598,7 +610,7 @@ export async function exportEditedPdf(
   original: File,
   edits: {
     textOverlays: TextItemOverlay[];
-    coverOriginalIds: string[];
+    deletedOriginalIds: string[];
     images: { pageIndex: number; bytes: Uint8Array; x: number; y: number; w: number; h: number; png: boolean }[];
     redactions: { pageIndex: number; x: number; y: number; w: number; h: number }[];
   },
@@ -607,20 +619,26 @@ export async function exportEditedPdf(
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
 
-  for (const item of edits.textOverlays) {
+  // Only touch text that actually changed — leave the original PDF visuals intact otherwise.
+  const writable = edits.textOverlays.filter(
+    (item) => !item.original || isTextModified(item) || edits.deletedOriginalIds.includes(item.id),
+  );
+
+  for (const item of writable) {
     const page = pages[item.pageIndex];
     if (!page) continue;
     const { height } = page.getSize();
-    if (item.original && edits.coverOriginalIds.includes(item.id)) {
+    const pdfY = height - item.y - item.height;
+    if (item.original) {
       page.drawRectangle({
-        x: item.x,
-        y: height - item.y - item.height,
-        width: Math.max(item.width, 4),
-        height: Math.max(item.height, 4),
+        x: item.x - 1,
+        y: pdfY - 1,
+        width: Math.max(item.width, 4) + 2,
+        height: Math.max(item.height, 4) + 2,
         color: rgb(1, 1, 1),
       });
     }
-    if (!item.text) continue;
+    if (!item.text || edits.deletedOriginalIds.includes(item.id)) continue;
     const hex = item.color.replace("#", "");
     const r = parseInt(hex.slice(0, 2), 16) / 255;
     const g = parseInt(hex.slice(2, 4), 16) / 255;
@@ -630,7 +648,8 @@ export async function exportEditedPdf(
       y: height - item.y - item.fontSize,
       size: item.fontSize,
       font,
-      color: rgb(r || 0, g || 0, b || 0),
+      color: rgb(Number.isFinite(r) ? r : 0, Number.isFinite(g) ? g : 0, Number.isFinite(b) ? b : 0),
+      maxWidth: Math.max(item.width, item.fontSize * 8),
     });
   }
 
